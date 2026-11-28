@@ -1,8 +1,8 @@
 {
  "game": "smokebreak",
  "product": "Smoke Break!",
- "width": 1280,
- "height": 720,
+ "width": 1920,
+ "height": 1080,
  "band": 16,
  "touch": {
   "pad": [
@@ -38,7 +38,7 @@
     "Build/ui-client-web-mobile.data.part03",
     "Build/ui-client-web-mobile.data.part04"
    ],
-   "size": 211444909,
+   "size": 211453854,
    "gzip": true
   }
  },
@@ -56,5 +56,5 @@
    ]
   }
  ],
- "version": "b541d420d1"
+ "version": "4844d82aff"
 }

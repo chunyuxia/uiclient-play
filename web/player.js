@@ -20,6 +20,19 @@ let info = null, unity = null, W = 1280, H = 720, BAND = 16;
 // frame with duplicates (same tag as last time) skipped. Some embedded browsers never fire the video callback.
 const frameListeners = [];
 function onVideoFrame(fn) { frameListeners.push(fn); }
+// While the listeners run: the picture of the frame they are told about (the <video> element, or the VideoFrame its
+// tag was read from); listeners that copy the frame draw this, never the <video> element directly.
+let frameSrc = null;
+let asyncTag = typeof VideoFrame === "function" && params.get("tagread") !== "sync";
+// Frame source of the split client (?framesrc=video: the old path). "track": the decoded frames straight from the
+// WebRTC track (MediaStreamTrackProcessor), tag read and drawn from the same frame. The old path wrapped the <video>
+// element's current picture in a VideoFrame on every video frame callback, and on the Linux/NVIDIA viewer that
+// constructor waits on the main thread for all queued GPU work, the client's WebGL frame included (11-14 ms of the
+// 16.7 ms frame, which tipped the client's frame loop into 30 Hz). Pixel streaming (no client) keeps the
+// <video> path: what it shows is the <video> element itself.
+let videoTrack = null, trackFrames = null;
+const trackSource = () => videoInClient && params.get("framesrc") !== "video" && typeof MediaStreamTrackProcessor === "function";
+const srcW = (s) => s.videoWidth || s.displayWidth || 0, srcH = (s) => s.videoHeight || s.displayHeight || 0;
 
 function log(msg) {
   const el = $("log");
@@ -172,7 +185,7 @@ const VIEW_NOTES = {
 let blackFrame = null;
 function videoForClient() {
   const v = $("video");
-  if (view !== "ui" && exactPairing) return heldFrame || blackFor(v);   // the frame that goes with the applied UI
+  if (view !== "ui" && exactPairing) return (heldVF && !canvasOverride ? heldProxy : heldFrame) || blackFor(v);   // the frame that goes with the applied UI
   if (view !== "ui" || !v.videoWidth) return v;
   if (!blackFrame || blackFrame.width !== v.videoWidth || blackFrame.height !== v.videoHeight) {
     blackFrame = document.createElement("canvas");
@@ -210,8 +223,315 @@ document.addEventListener("DOMContentLoaded", () => {
   document.addEventListener("fullscreenchange", () => setTimeout(layout, 50));
 });
 
+// Called by the client's UiOnlyWebVideoUpload (jslib) through window.uiOnlyWeb.upload: copy a picture (canvas / video / VideoFrame) into a WebGL texture the way
+// the client's UiOnlyWebVideoUpload did (rows flipped, sRGB bytes stored as they are), fast.
+// Chrome has no GPU path for uploading a DOM picture into an SRGB8_ALPHA8 texture (Unity's texture in Linear-color
+// projects): it copies through the CPU and blocks the page (31 ms per 1080p frame on the Linux viewer's GTX 1080,
+// against 1.4 ms into RGBA8). Here the picture goes into a private RGBA8 texture (fast path) and is drawn into the
+// sRGB texture by a shader that decodes sRGB to linear; the texture's sRGB encoding on write restores the same bytes.
+// YUV -> RGB for a VideoFrame's colorSpace (matrix and range): RGB = m * (YUV - off), all in 0..1, m column-major.
+// ?yuvmatrix=bt709|smpte170m|bt2020-ncl and ?yuvrange=full|limited override what the frame says.
+function yuvMatrix(cs) {
+  const key = (params.get("yuvmatrix") || (cs && cs.matrix) || "bt709") + "/" + (params.get("yuvrange") || (cs && cs.fullRange ? "full" : "limited"));
+  if (yuvMatrix.c[key]) return yuvMatrix.c[key];
+  const K = { bt709: [0.2126, 0.0722], smpte170m: [0.299, 0.114], bt470bg: [0.299, 0.114], "bt2020-ncl": [0.2627, 0.0593] }[key.split("/")[0]] || [0.2126, 0.0722];
+  const [kr, kb] = K, kg = 1 - kr - kb, full = key.endsWith("/full");
+  const ys = full ? 1 : 255 / 219, cs2 = full ? 1 : 255 / 224;
+  const m = new Float32Array([ys, ys, ys,                                              // column: Y
+                              0, -cs2 * 2 * kb * (1 - kb) / kg, cs2 * 2 * (1 - kb),   // column: U (Cb)
+                              cs2 * 2 * (1 - kr), -cs2 * 2 * kr * (1 - kr) / kg, 0]);  // column: V (Cr)
+  const off = new Float32Array([full ? 0 : 16 / 255, 128 / 255, 128 / 255]);
+  if (!yuvMatrix.logged) { yuvMatrix.logged = true; log("yuv upload: matrix " + key + (cs ? " (frame says " + cs.matrix + ", fullRange " + cs.fullRange + ")" : "")); }
+  return (yuvMatrix.c[key] = { m, off });
+}
+yuvMatrix.c = {};
+
+// The viewport and color mask, kept on the page side: Chrome answers getParameter(VIEWPORT / COLOR_WRITEMASK) with
+// a synchronous round trip to the GPU process, which first finishes everything queued, the UI client's whole WebGL
+// frame included (~9 ms per upload on the Linux/NVIDIA viewer: the UISplit frame-rate gap). The context's viewport()
+// and colorMask() are wrapped once (Unity's calls go through them too) and the values read once at the start.
+// ?shadowgl=0: query as before.
+const shadows = new WeakMap();
+function shadowOf(gl) {
+  let sh = shadows.get(gl);
+  if (sh) return sh;
+  if (params.get("shadowgl") === "0") return { get vp() { return gl.getParameter(gl.VIEWPORT); }, get mask() { return gl.getParameter(gl.COLOR_WRITEMASK); }, ps: (k) => gl.getParameter(k) };
+  // pixel-store values (UNPACK_ROW_LENGTH and the like are also answered by a round trip), by enum
+  const PSK = [gl.UNPACK_ALIGNMENT, gl.UNPACK_ROW_LENGTH, gl.UNPACK_SKIP_ROWS, gl.UNPACK_SKIP_PIXELS, gl.UNPACK_IMAGE_HEIGHT, gl.UNPACK_SKIP_IMAGES,
+               gl.UNPACK_FLIP_Y_WEBGL, gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.PACK_ALIGNMENT, gl.PACK_ROW_LENGTH, gl.PACK_SKIP_ROWS, gl.PACK_SKIP_PIXELS];
+  const psv = new Map(PSK.map((k) => [k, gl.getParameter(k)]));
+  sh = { vp: Array.from(gl.getParameter(gl.VIEWPORT)), mask: Array.from(gl.getParameter(gl.COLOR_WRITEMASK)), ps: (k) => (psv.has(k) ? psv.get(k) : gl.getParameter(k)) };
+  const vp = gl.viewport, cm = gl.colorMask, pst = gl.pixelStorei;
+  gl.viewport = function (x, y, w, h) { sh.vp = [x | 0, y | 0, w | 0, h | 0]; return vp.call(this, x, y, w, h); };
+  gl.colorMask = function (r, g, b, a) { sh.mask = [!!r, !!g, !!b, !!a]; return cm.call(this, r, g, b, a); };
+  gl.pixelStorei = function (k, v) {
+    const r = pst.call(this, k, v);
+    if (psv.has(k)) psv.set(k, typeof psv.get(k) === "boolean" ? !!v : v);
+    return r;
+  };
+  shadows.set(gl, sh);
+  return sh;
+}
+// ?prof=1: where an upload's time goes (ms, summed): state queries, picture upload, draw, state restore
+const upT = { query: 0, tex: 0, draw: 0, restore: 0 };
+const upQ = {}, qProf = params.get("qprof") === "1";
+function makeVideoUploader() {
+  const encOf = new WeakMap();   // Unity texture -> its color encoding (gl.SRGB or gl.LINEAR)
+  let res = null;
+  const VS = "#version 300 es\nvoid main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
+  // dec=1: the target is an sRGB texture (decode, the GPU encodes on write); dec=0: a linear target, copy as is
+  const FS = "#version 300 es\nprecision highp float;uniform highp sampler2D s;uniform int h;uniform int dec;out vec4 o;" +
+    "void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec4 c=texelFetch(s,ivec2(p.x,h-1-p.y),0);if(dec==0){o=c;return;}" +
+    "vec3 lo=c.rgb/12.92,hi=pow((c.rgb+0.055)/1.055,vec3(2.4));o=vec4(mix(hi,lo,vec3(lessThanEqual(c.rgb,vec3(0.04045)))),c.a);}";
+  // ?yuvupload=1 (track source): the decoded frame's own Y, U, V planes (I420; NV12: Y and interleaved UV), copied
+  // out once per decoded frame, go into small one-channel textures and are turned into RGB here. Chrome hands the
+  // track's frames over in CPU memory, and texImage2D(VideoFrame) converts them to RGBA on the main thread (about
+  // 12 ms per 1080p frame on the Linux/NVIDIA viewer, which held UISplit at ~35 shown fps); three plane uploads take
+  // about 1 ms. m/off: the frame's YUV->RGB matrix and offsets (its colorSpace, limited or full range); chroma is
+  // sampled bilinearly at the luma pixel's centre.
+  const FSY = "#version 300 es\nprecision highp float;uniform highp sampler2D sy;uniform highp sampler2D su;uniform highp sampler2D sv;" +
+    "uniform int h;uniform int dec;uniform int nv;uniform vec2 lsz;uniform mat3 m;uniform vec3 off;out vec4 o;" +
+    "void main(){ivec2 p=ivec2(gl_FragCoord.xy);ivec2 q=ivec2(p.x,h-1-p.y);vec2 uv=(vec2(q)+0.5)/lsz;" +
+    "float Y=texelFetch(sy,q,0).r;vec2 C=nv==1?texture(su,uv).rg:vec2(texture(su,uv).r,texture(sv,uv).r);" +
+    "vec3 c=clamp(m*(vec3(Y,C)-off),0.0,1.0);if(dec==0){o=vec4(c,1.0);return;}" +
+    "vec3 lo=c/12.92,hi=pow((c+0.055)/1.055,vec3(2.4));o=vec4(mix(hi,lo,vec3(lessThanEqual(c,vec3(0.04045)))),1.0);}";
+  function init(gl) {
+    const sh = (t, src) => { const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+    const p = gl.createProgram();
+    gl.attachShader(p, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    const py = gl.createProgram();
+    gl.attachShader(py, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(py, sh(gl.FRAGMENT_SHADER, FSY)); gl.linkProgram(py);
+    if (!gl.getProgramParameter(py, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(py));
+    const U = (n) => gl.getUniformLocation(py, n);
+    return { gl, p, uS: gl.getUniformLocation(p, "s"), uH: gl.getUniformLocation(p, "h"), uDec: gl.getUniformLocation(p, "dec"), vao: gl.createVertexArray(),
+             fb: gl.createFramebuffer(), stage: null, w: 0, h: 0,
+             py, y: { sy: U("sy"), su: U("su"), sv: U("sv"), h: U("h"), dec: U("dec"), nv: U("nv"), lsz: U("lsz"), m: U("m"), off: U("off") }, planes: null };
+  }
+  function planeTex(gl) {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return t;
+  }
+  // the YUV planes into three textures (units 0-2); pixel-store state is set here and put back by the caller
+  function uploadPlanes(gl, pl) {
+    if (!res.planes) res.planes = [planeTex(gl), planeTex(gl), planeTex(gl)];
+    const nv = pl.format === "NV12";
+    const cw = (pl.w + 1) >> 1, ch = (pl.h + 1) >> 1;
+    const sizes = nv ? [[pl.w, pl.h, 1], [cw, ch, 2]] : [[pl.w, pl.h, 1], [cw, ch, 1], [cw, ch, 1]];
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0); gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    sizes.forEach(([w, h, n], i) => {
+      gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, res.planes[i]); gl.bindSampler(i, null);
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, pl.layout[i].stride / n);
+      gl.texImage2D(gl.TEXTURE_2D, 0, n === 1 ? gl.R8 : gl.RG8, w, h, 0, n === 1 ? gl.RED : gl.RG, gl.UNSIGNED_BYTE, pl.buf, pl.layout[i].offset);
+    });
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+    if (nv) { gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, res.planes[2]); gl.bindSampler(2, null); }
+    return nv;
+  }
+  function encoding(gl, t) {
+    let e = encOf.get(t);
+    if (e !== undefined) return e;
+    const prev = gl.getParameter(gl.FRAMEBUFFER_BINDING), fb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    e = gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, prev); gl.deleteFramebuffer(fb);
+    encOf.set(t, e);
+    return e;
+  }
+  function direct(gl, t, src) {
+    const prev = gl.getParameter(gl.TEXTURE_BINDING_2D);
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.bindTexture(gl.TEXTURE_2D, prev);
+  }
+  // ?yuvupload=1 self-check, on the 30th, 600th and 3000th planes upload: the same frame converted by Chrome
+  // (texImage2D of the VideoFrame, the old path) and by the shader, both read back from Unity's texture; logged as
+  // "yuv check" (mean and max channel difference, share of pixels off by more than 8/255). The old path's picture is
+  // what stays in the texture that frame.
+  let yuvN = 0;
+  const yuvCheckDue = () => { yuvN++; return yuvN === 30 || yuvN === 600 || yuvN === 3000; };
+  function yuvCheck(gl, t, src, w, h, dec) {
+    const read = () => { const b = new Uint8Array(w * h * 4); gl.bindFramebuffer(gl.READ_FRAMEBUFFER, res.fb);
+      gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, b); return b; };
+    try {
+      const a = read();
+      gl.activeTexture(gl.TEXTURE0);
+      if (!res.stage) {
+        res.stage = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, res.stage);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      }
+      gl.bindTexture(gl.TEXTURE_2D, res.stage); gl.bindSampler(0, null);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, res.fb);
+      gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+      gl.useProgram(res.p); gl.uniform1i(res.uS, 0); gl.uniform1i(res.uH, h); gl.uniform1i(res.uDec, dec);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      const b = read();
+      let sum = 0, max = 0, off8 = 0, n = 0;
+      for (let i = 0; i < a.length; i += 4) {
+        let m = 0;
+        for (let c = 0; c < 3; c++) { const d = Math.abs(a[i + c] - b[i + c]); sum += d; if (d > m) m = d; }
+        if (m > max) max = m; if (m > 8) off8++; n++;
+      }
+      const r = { n: yuvN, meanDiff: +(sum / (3 * n)).toFixed(3), maxDiff: max, over8Pct: +(100 * off8 / n).toFixed(3) };
+      stats.yuvCheck = (stats.yuvCheck || []).concat([r]);
+      log("yuv check " + JSON.stringify(r));
+    } catch (e) { log("yuv check failed: " + e.message); }
+  }
+  // gl: the client's WebGL2 context; t: Unity's texture (w x h, the picture's size); src: the picture
+  return function upload(gl, t, src, w, h, mode, pl) {
+    // Every picture goes through our own staging texture, uploaded with texImage2D (a mutable texture), then a draw
+    // into Unity's texture. On the Linux/NVIDIA viewer (Chrome, ANGLE on GL) texSubImage2D from a video or VideoFrame
+    // reads the frame back through the CPU (35-50 ms per 1080p frame) while texImage2D copies on the GPU (~0.3 ms):
+    // mm-eval/linux/uploadbench. Unity's own texture is immutable (texSubImage2D only), hence the staging draw.
+    // ?srgbupload=direct: the old direct texSubImage2D, for comparison.
+    if (mode === "direct" || !(gl instanceof WebGL2RenderingContext)) { direct(gl, t, src); return "direct"; }
+    const t0 = performance.now();
+    if (qProf) {   // ?qprof=1: time each state query on its own (diagnostics)
+      const q = (name, fn) => { const a = performance.now(); fn(); upQ[name] = (upQ[name] || 0) + performance.now() - a; };
+      q("encoding", () => encoding(gl, t));
+      for (const [n, k] of [["draw", gl.DRAW_FRAMEBUFFER_BINDING], ["read", gl.READ_FRAMEBUFFER_BINDING], ["prog", gl.CURRENT_PROGRAM], ["vao", gl.VERTEX_ARRAY_BINDING],
+                            ["unit", gl.ACTIVE_TEXTURE], ["tex", gl.TEXTURE_BINDING_2D], ["samp", gl.SAMPLER_BINDING], ["ub", gl.PIXEL_UNPACK_BUFFER_BINDING],
+                            ["vp", gl.VIEWPORT], ["mask", gl.COLOR_WRITEMASK]]) q(n, () => gl.getParameter(k));
+      for (const [n, k] of [["blend", gl.BLEND], ["depth", gl.DEPTH_TEST], ["scissor", gl.SCISSOR_TEST], ["cull", gl.CULL_FACE], ["stencil", gl.STENCIL_TEST],
+                            ["rdiscard", gl.RASTERIZER_DISCARD], ["polyoff", gl.POLYGON_OFFSET_FILL], ["a2c", gl.SAMPLE_ALPHA_TO_COVERAGE], ["scov", gl.SAMPLE_COVERAGE]]) q(n, () => gl.isEnabled(k));
+      q("align", () => gl.getParameter(gl.UNPACK_ALIGNMENT)); q("rowlen", () => gl.getParameter(gl.UNPACK_ROW_LENGTH)); q("flipy", () => gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL));
+    }
+    const dec = encoding(gl, t) === gl.SRGB ? 1 : 0;
+    if (!res || res.gl !== gl) res = init(gl);
+    // the client's state, put back exactly afterwards (Unity tracks GL state on its side)
+    const S = {
+      draw: gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), read: gl.getParameter(gl.READ_FRAMEBUFFER_BINDING),
+      vp: shadowOf(gl).vp, prog: gl.getParameter(gl.CURRENT_PROGRAM), vao: gl.getParameter(gl.VERTEX_ARRAY_BINDING),
+      unit: gl.getParameter(gl.ACTIVE_TEXTURE), mask: shadowOf(gl).mask,
+    };
+    gl.activeTexture(gl.TEXTURE0);
+    const tex0 = gl.getParameter(gl.TEXTURE_BINDING_2D), samp0 = gl.getParameter(gl.SAMPLER_BINDING);
+    if (pl && (pl.w !== w || pl.h !== h)) pl = null;
+    // the planes path also binds units 1-2 and sets pixel-store state: saved here, put back in finally
+    const T12 = pl ? [1, 2].map((i) => { gl.activeTexture(gl.TEXTURE0 + i); return [gl.getParameter(gl.TEXTURE_BINDING_2D), gl.getParameter(gl.SAMPLER_BINDING)]; }) : null;
+    const PS = pl ? [gl.UNPACK_ALIGNMENT, gl.UNPACK_ROW_LENGTH, gl.UNPACK_SKIP_ROWS, gl.UNPACK_SKIP_PIXELS, gl.UNPACK_FLIP_Y_WEBGL, gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL]
+      .map((k) => [k, shadowOf(gl).ps(k)]) : null;
+    if (pl) gl.activeTexture(gl.TEXTURE0);
+    const CAPS = [gl.BLEND, gl.DEPTH_TEST, gl.SCISSOR_TEST, gl.CULL_FACE, gl.STENCIL_TEST, gl.RASTERIZER_DISCARD,
+                  gl.POLYGON_OFFSET_FILL, gl.SAMPLE_ALPHA_TO_COVERAGE, gl.SAMPLE_COVERAGE];
+    const caps = CAPS.map((c) => gl.isEnabled(c));
+    const t1 = performance.now(); upT.query += t1 - t0;
+    try {
+      if (!res.stage) {
+        res.stage = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, res.stage);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      }
+      res.w = w; res.h = h;
+      if (pl) {
+        const ub = gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING); if (ub) gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+        const nv = uploadPlanes(gl, pl);
+        if (ub) gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, ub);
+        const t2 = performance.now(); upT.tex += t2 - t1;
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, res.fb);
+        gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+        gl.viewport(0, 0, w, h);
+        for (const c of CAPS) gl.disable(c);
+        gl.colorMask(true, true, true, true);
+        const Y = res.y, k = yuvMatrix(pl.cs);
+        gl.useProgram(res.py); gl.uniform1i(Y.sy, 0); gl.uniform1i(Y.su, 1); gl.uniform1i(Y.sv, 2);
+        gl.uniform1i(Y.h, h); gl.uniform1i(Y.dec, dec); gl.uniform1i(Y.nv, nv ? 1 : 0); gl.uniform2f(Y.lsz, w, h);
+        gl.uniformMatrix3fv(Y.m, false, k.m); gl.uniform3fv(Y.off, k.off);
+        gl.bindVertexArray(res.vao);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        upT.draw += performance.now() - t2;
+        if (yuvCheckDue()) yuvCheck(gl, t, src, w, h, dec);
+        return dec ? "yuv-srgb" : "yuv-linear";
+      }
+      gl.bindTexture(gl.TEXTURE_2D, res.stage);
+      gl.bindSampler(0, null);
+      const ub = gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING); if (ub) gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);     // rows as in the picture (top first)
+      if (ub) gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, ub);
+      const t2 = performance.now(); upT.tex += t2 - t1;
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, res.fb);
+      gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+      gl.viewport(0, 0, w, h);
+      for (const c of CAPS) gl.disable(c);
+      gl.colorMask(true, true, true, true);
+      gl.useProgram(res.p); gl.uniform1i(res.uS, 0); gl.uniform1i(res.uH, h); gl.uniform1i(res.uDec, dec);
+      gl.bindVertexArray(res.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);                                           // flips rows like UNPACK_FLIP_Y
+      upT.draw += performance.now() - t2;
+    } finally {
+      const t3 = performance.now();
+      gl.bindVertexArray(S.vao); gl.useProgram(S.prog);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, S.draw); gl.bindFramebuffer(gl.READ_FRAMEBUFFER, S.read);
+      gl.viewport(S.vp[0], S.vp[1], S.vp[2], S.vp[3]);
+      gl.colorMask(S.mask[0], S.mask[1], S.mask[2], S.mask[3]);
+      CAPS.forEach((c, i) => (caps[i] ? gl.enable(c) : gl.disable(c)));
+      if (PS) for (const [k, v] of PS) gl.pixelStorei(k, v);
+      if (T12) T12.forEach(([tx, sp], j) => { gl.activeTexture(gl.TEXTURE1 + j); gl.bindSampler(1 + j, sp); gl.bindTexture(gl.TEXTURE_2D, tx); });
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindSampler(0, samp0); gl.bindTexture(gl.TEXTURE_2D, tex0); gl.activeTexture(S.unit);
+      upT.restore += performance.now() - t3;
+    }
+    return dec ? "stage-srgb" : "stage-linear";
+  };
+}
+
+const videoUpload = makeVideoUploader();
+let lastDrawn = -1;
+// ?upskip=1: the client calls upload once per animation frame (about 60 per second), while new video frames arrive
+// 35-45 times a second; each upload costs about 10 ms on the Linux/NVIDIA viewer. A held VideoFrame is a new object
+// for every new frame and never changes, so uploading the same one into the same texture again is skipped (a canvas
+// can change under the same object: never skipped).
+const uploadedVF = new WeakMap();   // Unity texture -> the VideoFrame last uploaded into it
+const upSkip = params.get("upskip") === "1";
+// ?yuvupload=1: VideoFrame -> its YUV planes copied out ({ format, w, h, buf, layout, cs }); buffers are reused
+const yuvUpload = params.get("yuvupload") === "1";
+const planesOf = new WeakMap(), planePool = [];
+const releasePlanes = (pl) => { if (pl && !pl.freed) { pl.freed = true; if (planePool.length < 6) planePool.push(pl.buf); } };
+async function copyPlanes(vf) {
+  if (!/^(I420|NV12)$/.test(vf.format || "")) return null;
+  const size = vf.allocationSize();
+  let buf = null;
+  while (planePool.length) { const b = planePool.pop(); if (b.byteLength === size) { buf = b; break; } }
+  if (!buf) buf = new Uint8Array(size);
+  const layout = await vf.copyTo(buf);
+  const r = vf.visibleRect;
+  return { format: vf.format, w: r.width, h: r.height, buf, layout, cs: vf.colorSpace ? vf.colorSpace.toJSON() : null, freed: false };
+}
+
 window.uiOnlyWeb = {
   video: videoForClient,
+  // the client's per-frame video upload (?srgbupload=direct: the old direct upload, for comparison)
+  upload(gl, t, src) {
+    const tp = performance.now();
+    const img = src && src.__vf ? src.__vf : src;   // the held VideoFrame behind its stand-in
+    if (upSkip && typeof VideoFrame === "function" && img instanceof VideoFrame && uploadedVF.get(t) === img) {
+      stats.uploadsSkipped = (stats.uploadsSkipped || 0) + 1; prof.upSkips++;
+    } else {
+      const pl = yuvUpload && typeof VideoFrame === "function" && img instanceof VideoFrame ? planesOf.get(img) : null;
+      stats.uploadPath = videoUpload(gl, t, img, srcW(img), srcH(img), params.get("srgbupload"), pl && !pl.freed ? pl : null);
+      if (upSkip && typeof VideoFrame === "function" && img instanceof VideoFrame) uploadedVF.set(t, img); else uploadedVF.delete(t);
+      prof.upMs += performance.now() - tp; prof.ups++;
+    }
+    // track source: a shown frame is a held frame the client draws for the first time (each with its exact UI state)
+    if ((src === heldFrame || src === heldProxy) && heldFrame.frame !== lastDrawn) {
+      lastDrawn = heldFrame.frame; stats.drawnFrames = (stats.drawnFrames || 0) + 1;
+      if (!fallbackOn) closeTaps(heldFrame.frame, null);
+      if (bench.on && stats.frameSource === "track") bench.frames.push({ t: performance.now(), f: heldFrame.frame, ui: pushedFrame, show: null });
+    }
+    return 1;
+  },
   onEmit(channel, json) {
     if (channel === "applied") {
       stats.applied++;
@@ -261,8 +581,19 @@ async function startClient() {
     files = { loader: versioned(rel(files.loader)), framework: versioned(rel(files.framework)),
               code: await joinedUrl(rel(files.code), "application/wasm"), data: await joinedUrl(rel(files.data), "application/octet-stream") };
   }
-  await loadScript(files.loader);
-  unity = await createUnityInstance(c, {
+  // ?buildbase=<origin>: the client build from a local copy on the viewer machine (mm-eval: build_cache.py), so the
+  // hundreds of MB are not loaded over the link that also carries the stream; same files, same names
+  const bb = params.get("buildbase");
+  if (bb && !info.static) {
+    const local = (u) => typeof u === "string" && u.startsWith("/client/Build/") ? bb + "/" + info.game + u.slice("/client".length) : u;
+    files = { ...files, loader: local(files.loader), framework: local(files.framework), code: local(files.code), data: local(files.data) };
+    log("client build from " + bb);
+  }
+  c.addEventListener("webglcontextlost", () => setFallback(true, "WebGL context lost"));
+  try { await loadScript(files.loader); }
+  catch (e) { setFallback(true, "client loader failed"); return; }
+  if (params.get("fallback")) setTimeout(() => setFallback(true, "test"), Number(params.get("fallback")) * 1000);
+  try { unity = await createUnityInstance(c, {
     dataUrl: files.data, frameworkUrl: files.framework, codeUrl: files.code,
     companyName: "uiclient", productName: info.product + " UI client", productVersion: "1",
     devicePixelRatio: params.get("legacysize") === "1" ? 1 : unityPixelRatio, matchWebGLToCanvasSize: params.get("legacysize") !== "1",
@@ -272,7 +603,8 @@ async function startClient() {
     $("panel").dataset.loading = Math.round(p * 100);
     if (p >= 0.9 && !startClient.reported90) { startClient.reported90 = true; report("client-90", { ms: Math.round(performance.now() - pageT0) }); }
     if (params.get("mode") !== "replay") setStatus(p < 1 ? "Loading the game client: " + Math.round(p * 100) + "%" : "");
-  });
+  }); }
+  catch (e) { log("UI client failed: " + e); setFallback(true, "client failed to start"); return; }
   if (pcRef && pcRef.iceConnectionState !== "connected" && pcRef.iceConnectionState !== "completed") setStatus("Connecting to the game...");
   report("client-loaded", { ms: Math.round(performance.now() - pageT0) });
   phase = "client loaded";
@@ -437,25 +769,49 @@ function onUiMessage(text) {
 // heldFrame, which is what the client draws (the <video> element runs on regardless). A frame whose state has not
 // arrived is skipped, so the screen always shows a video frame with exactly the UI the game showed with it.
 let heldFrame = null, exactPairing = false;
+// Track frame source: the held frame is kept as the decoded VideoFrame itself (a clone) and handed to the client's
+// upload as is (GPU to GPU), instead of being drawn into the 2D canvas first: with the canvas in between, each upload
+// took about 10 ms on the Linux/NVIDIA viewer. The canvas is filled from it only when a capture needs to draw on it
+// (heldCanvas). The client sees a stand-in with the <video> fields it reads; upload() unwraps it.
+let heldVF = null, canvasOverride = false;
+const heldProxy = { readyState: 4, __vf: null, frame: -1 };
+Object.defineProperties(heldProxy, { videoWidth: { get: () => heldFrame ? heldFrame.width : 0 }, videoHeight: { get: () => heldFrame ? heldFrame.height : 0 } });
+function heldCanvas() {   // the held picture as the 2D canvas (captures draw over it); the client shows the canvas until the next frame
+  if (heldVF && heldFrame.stale) { heldFrame.ctx.drawImage(heldVF, 0, 0, heldFrame.width, heldFrame.height); heldFrame.stale = false; }
+  canvasOverride = true;
+  return heldFrame;
+}
 function holdFrame(v) {
   if (!heldFrame) {
     heldFrame = document.createElement("canvas");
     Object.defineProperties(heldFrame, { videoWidth: { get: () => heldFrame.width }, videoHeight: { get: () => heldFrame.height }, readyState: { value: 4 } });
     heldFrame.ctx = heldFrame.getContext("2d");
   }
-  if (heldFrame.width !== v.videoWidth || heldFrame.height !== v.videoHeight) { heldFrame.width = v.videoWidth; heldFrame.height = v.videoHeight; }
-  heldFrame.ctx.drawImage(v, 0, 0);
+  // the game may send the world at a lower resolution when bandwidth is low (-uionlyStreamWorldScale): the held frame
+  // keeps the largest size seen, so the client's picture (and its tag-band crop) stays the same size
+  const w = Math.max(fullVideo.w, srcW(v)), h = Math.max(fullVideo.h, srcH(v));
+  if (heldFrame.width !== w || heldFrame.height !== h) { heldFrame.width = w; heldFrame.height = h; }
+  const tp = performance.now();
+  if (heldVF) { releasePlanes(planesOf.get(heldVF)); heldVF.close(); heldVF = null; }
+  canvasOverride = false;
+  if (typeof VideoFrame === "function" && v instanceof VideoFrame && srcW(v) === w && srcH(v) === h && params.get("heldvf") !== "0") {
+    heldVF = v.clone(); heldProxy.__vf = heldVF; heldFrame.stale = true;
+    const pl = planesOf.get(v); if (pl) { planesOf.set(heldVF, pl); pl.held = true; }
+  } else {
+    heldFrame.ctx.drawImage(v, 0, 0, w, h); heldFrame.stale = false;
+  }
+  prof.holdMs += performance.now() - tp; prof.holds++; stats.heldFrames = (stats.heldFrames || 0) + 1;
 }
 let pairingPaused = false;   // a paired reference capture is in progress (bench only): the shown picture stays as it is
 onVideoFrame((f, meta, d) => {
-  if (syncMode !== "lockstep" || params.get("ui") === "0" || pairingPaused) return;   // no UI channel (pixel streaming): nothing to pair
+  if (syncMode !== "lockstep" || params.get("ui") === "0" || pairingPaused || fallbackOn) return;   // no UI channel (pixel streaming), or the fallback: nothing to pair
   if (d !== null && d !== undefined) {
     exactPairing = true;
     const need = d < 63 ? f - d : Infinity;
     if (!(newestFrame >= need)) { stats.uiWaitSkipped = (stats.uiWaitSkipped || 0) + 1; return; }   // its UI state is not here yet
     stats.uiExactFrames = (stats.uiExactFrames || 0) + 1;
   }
-  if (exactPairing) { holdFrame($("video")); heldFrame.frame = f; }
+  if (exactPairing) { holdFrame(frameSrc || $("video")); heldFrame.frame = heldProxy.frame = f; }
   if (!stateQueue.length) return;
   let n = 0;
   while (n < stateQueue.length && stateQueue[n].f <= f) n++;
@@ -539,6 +895,7 @@ async function connectWith(pc) {
   }
   pc.ontrack = (e) => {
     $("video").srcObject = e.streams[0] || new MediaStream([e.track]);
+    if (e.track.kind === "video") { videoTrack = e.track; if (trackFrames) trackFrames(e.track); }
     // play frames as soon as they can be decoded: on mobile networks the browser otherwise grows its playout
     // buffer with the network's jitter (hundreds of ms). ?jitterms=N sets another target (ms).
     const target = params.get("jitterms") !== null ? +params.get("jitterms") : 0;
@@ -708,7 +1065,7 @@ function reportNow(kind, data) {
                                   heapMB: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : undefined }, data || {}));
   if (pageEvents.length === 1) setTimeout(flushEvents, 1000);
 }
-function flushEvents() {
+function flushEvents(final) {
   if (!pageEvents.length) return;
   if (info && info.static) {
     // no server behind the page: through the relay to the game machine, once it accepted this page's offer
@@ -716,12 +1073,14 @@ function flushEvents() {
     relaySend({ type: "events", events: pageEvents.splice(0, 200) });
     return;
   }
-  const batch = pageEvents.splice(0);
-  fetch("/api/event", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(batch), keepalive: true })
+  const batch = pageEvents.splice(0), body = JSON.stringify(batch);
+  // keepalive only for the last flush as the page goes away: Chrome caps the bytes of all keepalive requests in flight
+  // (64 KiB) and rejects every later one, which silently ended the page's event log about 230 s into each run
+  fetch("/api/event", { method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: !!final && body.length < 60000 })
     .catch(() => pageEvents.unshift(...batch));   // offline: kept for the next attempt
 }
 setInterval(flushEvents, 5000);
-addEventListener("pagehide", () => { report("page-hide"); flushEvents(); });
+addEventListener("pagehide", () => { report("page-hide"); flushEvents(true); });
 addEventListener("error", (e) => report("error", { message: String(e.message).slice(0, 300) }));
 document.addEventListener("visibilitychange", () => report(document.hidden ? "hidden" : "visible"));
 
@@ -741,13 +1100,17 @@ const pendingTaps = [];
 // Clock offset (game timing clock - this page's clock), from the tap whose answer came back fastest: there the trips up
 // and down are taken as equal (the usual NTP estimate). Its error is at most half that fastest round trip.
 let clockOffset = null, bestRoundTrip = Infinity;
+const probeCts = new Set();   // ct of the latency probes sent (?probe=), until their ack
 function tapAck(m) {
   const ta = performance.now();
   if (m.rx !== undefined && m.tx !== undefined) {
     const rt = (ta - m.ct) - (m.tx - m.rx);
     if (rt < bestRoundTrip) { bestRoundTrip = rt; clockOffset = ((m.rx - m.ct) + (m.tx - ta)) / 2; }
   }
-  if (pendingTaps.length < 50) pendingTaps.push({ ct: m.ct, gf: m.gf, rx: m.rx, tx: m.tx, ta, ackMs: Math.round(ta - m.ct) });
+  // ctWall: the press on the wall clock (epoch ms), to line it up with the viewer's base-path pings
+  const probe = probeCts.delete(m.ct);
+  if (pendingTaps.length < 50) pendingTaps.push({ ct: m.ct, gf: m.gf, rx: m.rx, tx: m.tx, ta, ackMs: Math.round(ta - m.ct), probe,
+                                                  ctWall: Math.round(Date.now() - (ta - m.ct)) });
 }
 function tapFrameComposed(m) {
   const p = pendingTaps.find((x) => x.ct === m.ct && x.gf === m.gf);
@@ -760,7 +1123,10 @@ function finishTap(p) {
   // screen (jitter buffer, decoding). Split of totalMs (= upMs + gameMs + downMs): upMs: press -> the game has it;
   // gameMs: the game has it -> the frame with the result is made (waiting for the frame, rendering); downMs: that frame
   // made -> on this screen (encoding, sending, network, jitter buffer, decoding)
-  const o = { totalMs: Math.round(p.shownAt - p.ct), ackMs: p.ackMs, shownMs: p.shownMs, rttMs: rtp.rttMs, framesLate: p.framesLate };
+  const o = { totalMs: Math.round(p.shownAt - p.ct), ackMs: p.ackMs, shownMs: p.shownMs, rttMs: rtp.rttMs, framesLate: p.framesLate,
+              dispMs: p.dispAt !== undefined ? Math.round((p.dispAt - p.ct) * 10) / 10 : undefined, vsyncMs: p.vsyncMs && Math.round(p.vsyncMs * 100) / 100,
+              expDispMs: p.expDisp ? Math.round((p.expDisp - p.ct) * 10) / 10 : undefined, closedBy: p.closedBy,
+              probe: p.probe || undefined, ctWall: p.ctWall };
   if (p.tc !== undefined && clockOffset !== null) {
     Object.assign(o, { upMs: Math.round(p.rx - p.ct - clockOffset), gameMs: Math.round(p.tc - p.rx), downMs: Math.round(p.shownAt - (p.tc - clockOffset)),
                        ackDownMs: Math.round(p.ta - (p.tx - clockOffset)), clockErrMs: Math.round(bestRoundTrip / 2),
@@ -768,16 +1134,65 @@ function finishTap(p) {
   }
   report("tap", o);
 }
-onVideoFrame((f) => {
+// Display time of a tap's result: the rendering frame in which the first picture at least as new as the acked frame is
+// handed to the compositor, plus one refresh interval (it scans out at the next vsync). The same estimate for both arms:
+// pixel streaming closes the tap in the <video> frame callback; with the UI client compositing (UISplit), when the
+// client first draws the held frame (after the pairing wait and the UI state apply), not when the frame is decoded.
+// dispAt is on this page's clock. Physical scan-out and panel delay of the monitor are not included.
+let vsyncMs = 1000 / 60;
+{
+  const iv = []; let last = 0;
+  const loop = (t) => { if (last) { iv.push(t - last); if (iv.length > 120) iv.shift();
+                                    const s = iv.slice().sort((a, b) => a - b); vsyncMs = s[s.length >> 1]; }
+                        last = t; requestAnimationFrame(loop); };
+  requestAnimationFrame(loop);
+}
+function closeTaps(f, meta) {
+  if (!pendingTaps.length) return;
+  const frameTs = document.timeline && document.timeline.currentTime != null ? document.timeline.currentTime : performance.now();
   for (const p of pendingTaps.slice()) {
     if (p.shownAt !== undefined || f < p.gf) continue;
-    Object.assign(p, { shownAt: performance.now(), shownMs: stats.shownMs, framesLate: f - p.gf });
+    Object.assign(p, { shownAt: performance.now(), shownMs: stats.shownMs, framesLate: f - p.gf, frameTs, vsyncMs,
+                       dispAt: frameTs + vsyncMs, expDisp: meta && meta.expectedDisplayTime, closedBy: videoInClient && !fallbackOn ? "client" : "video" });
     finishTap(p);
   }
-});
+}
+onVideoFrame((f, meta) => { if (!videoInClient || fallbackOn) closeTaps(f, meta); });
+// ?probe=MS: during the measured window, a no-op key press every MS ms (+0..50% jitter, so probes do not lock to the
+// frame clock). "LatencyProbe" maps to no key in the game (X11Input/InputSystemBridge leave it unmapped), so it changes
+// nothing; "rp":1 lets it past the game-side input replay; the game still answers it (ack, fc), which closes a tap.
+function startProbes(ms) {
+  const tick = () => {
+    if (!bench.on) return;
+    const o = { t: "kdown", code: "LatencyProbe", key: "", rp: 1, probe: 1 };
+    sendInput(o);
+    if (o.ct !== undefined) { probeCts.add(o.ct); if (probeCts.size > 200) probeCts.delete(probeCts.values().next().value); }
+    setTimeout(tick, ms * (1 + 0.5 * Math.random()));
+  };
+  log("latency probes every " + ms + " ms");
+  setTimeout(tick, ms);
+}
+// Fallback: when this browser cannot draw the UI (the client failed to load, its WebGL context was lost, or the page
+// was told to with ?fallback=SECONDS), the game streams its whole picture, UI included, as in pixel streaming, and the
+// page shows the video alone. The UI state stream goes on, so the client can take over again.
+let fallbackOn = false;
+function sendFallback() {
+  const c = inputChannel;
+  if (c && c.readyState === "open") c.send(JSON.stringify({ t: "fallback", on: fallbackOn }));
+}
+function setFallback(on, why) {
+  if (fallbackOn === on) return;
+  fallbackOn = on;
+  stats.fallback = on; stats.fallbackWhy = why; stats.fallbackAt = Math.round(performance.now() - pageT0);
+  log("fallback to the whole picture: " + on + " (" + why + ")");
+  report("fallback", { on, why });
+  sendFallback();
+  view = on ? "world" : (params.get("view") || "full");
+  applyView();
+}
 function setupInput(ch) {
   inputChannel = ch;
-  ch.onopen = () => log("input channel open (click the picture to give it keyboard focus)");
+  ch.onopen = () => { log("input channel open (click the picture to give it keyboard focus)"); if (fallbackOn) sendFallback(); };
   ch.onclose = () => log("input channel closed");
   // timing: the game answers each press with the frame it took effect in ("ack"); the first frame at least that new
   // on screen closes the loop: tap -> game -> video -> screen, in ms on this page's own clock
@@ -906,16 +1321,51 @@ function crc8(bytes) {
   for (const b of bytes) { c ^= b; for (let k = 0; k < 8; k++) c = c & 0x80 ? ((c << 1) ^ 0x07) & 0xff : (c << 1) & 0xff; }
   return c;
 }
+const fullVideo = { w: 0, h: 0 };   // the largest video size seen (the game's full resolution)
 function readTag(video) {
   const vw = video.videoWidth, vh = video.videoHeight;
   if (!vw || vh <= BAND) return null;
-  tagCanvas.width = vw; tagCanvas.height = BAND;
-  tagCtx.drawImage(video, 0, vh - BAND, vw, BAND, 0, 0, vw, BAND);
-  const px = tagCtx.getImageData(0, 0, vw, BAND).data;
-  const bit = (i) => {
-    const x = Math.floor((i + 0.5) * vw / 48), y = BAND >> 1, o = (y * vw + x) * 4;
-    return (px[o] + px[o + 1] + px[o + 2]) / 3 > 128 ? 1 : 0;
-  };
+  if (vw >= fullVideo.w && vh >= fullVideo.h) { fullVideo.w = vw; fullVideo.h = vh; }
+  // a video sent at reduced resolution has a proportionally thinner tag band
+  const band = fullVideo.h ? Math.max(2, Math.round(BAND * vh / fullVideo.h)) : BAND;
+  tagCanvas.width = vw; tagCanvas.height = band;
+  tagCtx.drawImage(video, 0, vh - band, vw, band, 0, 0, vw, band);
+  const px = tagCtx.getImageData(0, 0, vw, band).data;
+  return decodeTag(vw, band, (x, y) => { const o = (y * vw + x) * 4; return (px[o] + px[o + 1] + px[o + 2]) / 3; });
+}
+
+// Asynchronous tag read (default where WebCodecs exists; ?tagread=sync for the old path): the synchronous read above
+// waits on the main thread until the GPU has finished all queued work, the UI client's WebGL frame included (about
+// 48 ms per frame with the Unchained client on the Linux viewer, which capped UISplit at 13-15 shown frames per second).
+// Here the frame the callback announced is wrapped in a VideoFrame, only the tag rows are copied out (a promise), and
+// that same VideoFrame is what the frame listeners draw (held frame, reference frames), so pairing stays exact even
+// though the <video> element may have moved on by the time the copy finishes.
+async function readTagAsync(video) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || vh <= BAND) return null;
+  return readTagOfFrame(new VideoFrame(video));
+}
+// the tag of a VideoFrame (closed here on error; on success the caller owns it: { tag, frame })
+async function readTagOfFrame(vf) {
+  try {
+    if (!vf.format) throw new Error("frame format not readable");
+    const r = vf.visibleRect;
+    if (r.width >= fullVideo.w && r.height >= fullVideo.h) { fullVideo.w = r.width; fullVideo.h = r.height; }
+    let band = fullVideo.h ? Math.max(2, Math.round(BAND * r.height / fullVideo.h)) : BAND;
+    band += band & 1;                                     // 4:2:0 frames: the copied rows start and end on even rows
+    const rect = { x: r.x, y: r.y + r.height - band, width: r.width, height: band };
+    const buf = new Uint8Array(vf.allocationSize({ rect }));
+    const layout = await vf.copyTo(buf, { rect });
+    const { offset, stride } = layout[0];                 // YUV formats: plane 0 is luma; RGB formats: 4 bytes per pixel
+    const lum = /^(RGB|BGR)/.test(vf.format)
+      ? (x, y) => { const o = offset + y * stride + x * 4; return (buf[o] + buf[o + 1] + buf[o + 2]) / 3; }
+      : (x, y) => buf[offset + y * stride + x];
+    return { tag: decodeTag(r.width, band, lum), frame: vf };
+  } catch (e) { vf.close(); throw e; }
+}
+
+function decodeTag(vw, band, lum) {
+  const bit = (i) => lum(Math.floor((i + 0.5) * vw / 48), band >> 1) > 128 ? 1 : 0;
   if (bit(0) !== 1 || bit(1) !== 0) return null;
   let f = 0; for (let i = 0; i < 32; i++) f = (f * 2) + bit(2 + i);
   let crc = 0; for (let i = 0; i < 8; i++) crc = (crc << 1) | bit(34 + i);
@@ -927,11 +1377,39 @@ function readTag(video) {
 }
 
 
+// ?prof=1: once a second, where the page's time goes (page-events.jsonl, kind "prof"): animation frames, video frame
+// callbacks, the frame-tag read and the held-frame copy (ms per second), long tasks, decoded/dropped video frames
+const prof = { tagMs: 0, callbacks: 0, holdMs: 0, holds: 0, raf: 0, rafMaxGap: 0, longMs: 0, longs: 0, tagLagMs: 0, tagReads: 0, upMs: 0, ups: 0, upSkips: 0, planeMs: 0, planeCopies: 0 };
+if (params.get("prof")) {
+  let lastRaf = performance.now();
+  const tick = () => { const n = performance.now(); prof.rafMaxGap = Math.max(prof.rafMaxGap, n - lastRaf); lastRaf = n; prof.raf++; requestAnimationFrame(tick); };
+  requestAnimationFrame(tick);
+  try { new PerformanceObserver((l) => { for (const e of l.getEntries()) { prof.longs++; prof.longMs += e.duration; } }).observe({ entryTypes: ["longtask"] }); } catch (_) { /* unsupported */ }
+  let q0 = null, t0 = performance.now();
+  setInterval(() => {
+    const v = $("video"), q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null, n = performance.now(), s = (n - t0) / 1000;
+    const r = (x) => Math.round(x * 10) / 10;
+    const out = { rafFps: r(prof.raf / s), rafMaxGapMs: Math.round(prof.rafMaxGap), callbacksPerS: r(prof.callbacks / s), tagMsPerS: r(prof.tagMs / s),
+                  holdsPerS: r(prof.holds / s), holdMsPerS: r(prof.holdMs / s), longTasks: prof.longs, longMsPerS: r(prof.longMs / s),
+                  videoOpacity: v.style.opacity, hidden: document.hidden, tagRead: asyncTag ? "async" : "sync",
+                  tagLagMs: prof.tagReads ? r(prof.tagLagMs / prof.tagReads) : null, tagQueueSkipped: stats.tagQueueSkipped || 0,
+                  uploadPath: stats.uploadPath || null, uploadsPerS: r(prof.ups / s), uploadMsPerS: r(prof.upMs / s), uploadSkipsPerS: r(prof.upSkips / s),
+                  planeCopiesPerS: r(prof.planeCopies / s), planeCopyMsPerS: r(prof.planeMs / s),
+                  upQueryMsPerS: r(upT.query / s), upTexMsPerS: r(upT.tex / s), upDrawMsPerS: r(upT.draw / s), upRestoreMsPerS: r(upT.restore / s) };
+    if (q && q0) { out.decodedPerS = r((q.totalVideoFrames - q0.totalVideoFrames) / s); out.droppedPerS = r((q.droppedVideoFrames - q0.droppedVideoFrames) / s); }
+    q0 = q && { totalVideoFrames: q.totalVideoFrames, droppedVideoFrames: q.droppedVideoFrames }; t0 = n;
+    for (const k of Object.keys(prof)) prof[k] = 0;
+    for (const k of Object.keys(upT)) upT[k] = 0;
+    if (qProf) { report("qprof", Object.fromEntries(Object.entries(upQ).map(([k, v]) => [k, Math.round(v * 10 / s) / 10]))); for (const k of Object.keys(upQ)) upQ[k] = 0; }
+    report("prof", out);
+  }, 1000);
+}
+if (params.get("vidopacity")) setInterval(() => { $("video").style.opacity = params.get("vidopacity"); }, 500);   // profiling: the hidden <video>'s opacity
+
 function watchFrames() {
   const v = $("video");
   let viaVideo = false, lastSeen = -1;
-  const handle = (meta) => {
-    const tag = readTag(v);
+  const process = (tag, meta, src) => {
     const f = tag ? tag.f : null;
     if (f !== null && f === lastSeen) return;          // rAF fallback: the same video frame is still shown
     stats.videoFrames++;
@@ -940,8 +1418,61 @@ function watchFrames() {
     if (stats.lastFrame >= 0 && f !== stats.lastFrame + 1) stats.frameGaps++;   // the game renders faster than the stream
     stats.lastFrame = lastSeen = f;
     if (meta && meta.receiveTime && meta.presentationTime) stats.shownMs = Math.round(meta.presentationTime - meta.receiveTime);
-    for (const fn of frameListeners) fn(f, meta, tag.d);
+    frameSrc = src;
+    try { for (const fn of frameListeners) fn(f, meta, tag.d); } finally { frameSrc = null; }
   };
+  let chain = Promise.resolve(), inflight = 0;
+  const handle = (meta) => {
+    if (asyncTag && meta) {                             // video frame callback: read the tag off the main thread
+      if (inflight >= 3) { stats.tagQueueSkipped = (stats.tagQueueSkipped || 0) + 1; return; }
+      inflight++;
+      const tp = performance.now();
+      const p = readTagAsync(v);
+      prof.tagMs += performance.now() - tp; prof.callbacks++;
+      chain = chain.then(() => p).then((res) => {         // in callback order
+        if (!res) return;
+        prof.tagLagMs += performance.now() - tp; prof.tagReads++;
+        try { process(res.tag, meta, res.frame); } finally { res.frame.close(); }
+      }, (e) => {
+        if (asyncTag) { asyncTag = false; log("asynchronous tag read off (" + e.message + "): reading synchronously"); }
+      }).finally(() => { inflight--; });
+      return;
+    }
+    const tp = performance.now();
+    const tag = readTag(v);
+    prof.tagMs += performance.now() - tp; prof.callbacks++;
+    process(tag, meta, v);
+  };
+  if (trackSource()) {
+    let reading = null;
+    trackFrames = (track) => {
+      if (reading === track) return;
+      reading = track;
+      const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+      log("frame source: video track (MediaStreamTrackProcessor)");
+      stats.frameSource = "track";
+      (async () => {
+        for (;;) {
+          const { value: vf, done } = await reader.read();
+          if (done || reading !== track) { if (vf) vf.close(); break; }
+          if (!stats.vfFormat) { stats.vfFormat = String(vf.format); log("frame source: VideoFrame format " + vf.format + " " + vf.codedWidth + "x" + vf.codedHeight); }
+          const tp = performance.now();
+          let res = null;
+          try { res = await readTagOfFrame(vf); } catch (e) { stats.tagBad++; continue; }
+          prof.callbacks++; prof.tagLagMs += performance.now() - tp; prof.tagReads++;
+          let pl = null;
+          if (yuvUpload && res.tag) {
+            const tc = performance.now();
+            try { pl = await copyPlanes(vf); if (pl) planesOf.set(vf, pl); } catch (e) { if (!stats.yuvCopyErr) { stats.yuvCopyErr = e.message; log("yuv upload: plane copy failed (" + e.message + ")"); } }
+            prof.planeMs += performance.now() - tc; prof.planeCopies++;
+          }
+          try { process(res.tag, null, res.frame); } finally { res.frame.close(); if (pl && !pl.held) releasePlanes(pl); }
+        }
+      })().catch((e) => log("frame source: " + e.message));
+    };
+    if (videoTrack) trackFrames(videoTrack);
+    return;
+  }
   if ("requestVideoFrameCallback" in HTMLVideoElement.prototype) {
     const onFrame = (now, meta) => { viaVideo = true; handle(meta); v.requestVideoFrameCallback(onFrame); };
     v.requestVideoFrameCallback(onFrame);
@@ -1029,7 +1560,7 @@ async function refreshPanel() {
 const bench = { on: false, frames: [], applied: [], rtp: [], t0: 0 };
 
 onVideoFrame((f, meta) => {
-  if (!bench.on) return;
+  if (!bench.on || stats.frameSource === "track") return;   // track source: counted where the client draws (upload)
   bench.frames.push({ t: performance.now(), f, ui: pushedFrame, show: meta ? meta.expectedDisplayTime : null });
 });
 
@@ -1086,6 +1617,7 @@ function summarize(seconds) {
              dropped: (r1.dropped || 0) - (r0.dropped || 0), freezes: (r1.freezes || 0) - (r0.freezes || 0),
              codec: negotiatedCodec(), decoder: r1.decoder || null, size: r1.w ? r1.w + "x" + r1.h : null, rttMs: r1.rtt !== undefined ? r1.rtt * 1000 : null },
     frameClock: fr.some((x) => x.show !== null) ? "requestVideoFrameCallback" : "requestAnimationFrame",
+    tagRead: asyncTag ? "async" : "sync", tagQueueSkipped: stats.tagQueueSkipped || 0, uploadPath: stats.uploadPath || null,
     webgl: webglRenderer(),
     userAgent: navigator.userAgent,
   };
@@ -1112,7 +1644,15 @@ function keyCode(k) {
 }
 const sleep = (s) => new Promise((r) => setTimeout(r, s * 1000));
 async function playSteps(steps) {
+  // {"frame": n}: wait until the viewer shows a game frame at least n frames after the one on screen when the script
+  // started (frame-anchored replay: a game that stalls, or video that arrives late, delays the next input instead of
+  // letting inputs pile up into one frame, where the game would merge them)
+  const base = stats.lastFrame;
   for (const st of steps) {
+    if (st.frame !== undefined) {
+      while (stats.lastFrame - base < st.frame) await sleep(0.004);
+      continue;
+    }
     if (st.wait !== undefined) await sleep(st.wait);
     else if (st.click) {
       const [x, y] = st.click;
@@ -1134,6 +1674,20 @@ async function playSteps(steps) {
       sendInput({ t: "down", b: 0, x: x1, y: y1 });
       for (let i = 1; i <= n; i++) { await sleep(0.03); sendInput({ t: "move", x: x1 + (x2 - x1) * i / n, y: y1 + (y2 - y1) * i / n }); }
       sendInput({ t: "up", b: 0, x: x2, y: y2 });
+    } else if (st.ev) {
+      // {"ev":{t,x,y,b,dy,code,key}}: a recorded input event sent again as it was (move, down, up, wheel, kdown, kup);
+      // a frame-anchored list of these replays a recording edge for edge
+      const o = {};
+      for (const k of ["t", "x", "y", "b", "dy", "code", "key"]) if (st.ev[k] !== undefined) o[k] = st.ev[k];
+      sendInput(o);
+      continue;
+    } else if (st.kdown || st.kup) {
+      // {"kdown":"W"} / {"kup":"W"}: one key edge, so keys can overlap (held W while tapping A) and other inputs are
+      // never blocked by a hold; with {"frame":n} before each, every edge lands where it was recorded
+      const c = keyCode(st.kdown || st.kup);
+      sendInput(st.kdown ? { t: "kdown", code: c, key: c.length === 4 && c.startsWith("Key") ? c[3].toLowerCase() : "" }
+                         : { t: "kup", code: c, key: "" });
+      continue;
     } else if (st.key || st.keys) {
       const codes = (st.keys || [st.key]).map(keyCode);
       for (const c of codes) sendInput({ t: "kdown", code: c, key: c.length === 4 && c.startsWith("Key") ? c[3].toLowerCase() : "" });
@@ -1148,12 +1702,22 @@ async function runBench(seconds) {
   phase = "bench";
   log("benchmark: warming up 5 s, then measuring " + seconds + " s");
   await new Promise((r) => setTimeout(r, 5000));
+  // ?benchAt=<epoch ms, this machine's clock>: start measuring (and the input script) exactly then, e.g. when a network
+  // emulator's trace reaches a known point, so every mode sees the same stretch of the trace whatever its load time.
+  // summary.benchAtLateMs > 0: the page was not ready by then (the window starts that much later in the trace).
+  if (params.get("benchAt")) {
+    const wait = +params.get("benchAt") - Date.now();
+    bench.lateMs = Math.max(0, Math.round(-wait));
+    if (wait > 0) { log("benchmark: waiting " + Math.round(wait) + " ms for benchAt"); await new Promise((r) => setTimeout(r, wait)); }
+    else log("benchmark: page ready " + bench.lateMs + " ms after benchAt");
+  }
   const script = await (await fetch("/api/script")).json();
   if (script.steps && script.steps.length) { log("benchmark: playing " + script.steps.length + " input steps"); playSteps(script.steps); }
   stats.tagOk = 0; stats.tagBad = 0;
   bench.chars0 = stats.uiStateChars || 0; bench.keys0 = stats.uiKeyframes || 0;
   bench.exact0 = stats.uiExactFrames || 0; bench.wait0 = stats.uiWaitSkipped || 0;
-  bench.on = true; bench.t0 = performance.now();
+  bench.on = true; bench.t0 = performance.now(); bench.holdUploads = true; bench.paired0 = stats.heldFrames || 0; bench.drawn0 = stats.drawnFrames || 0;
+  if (+params.get("probe") > 0) startProbes(+params.get("probe"));
   if (params.get("drop")) {
     bench.drops = params.get("drop").split(",").map((x) => { const [at, len] = x.split(":").map(Number); return { at, for: len }; });
     for (const d of bench.drops)
@@ -1177,8 +1741,23 @@ async function runBench(seconds) {
   const timer = setInterval(sampleRtp, 1000);
   await new Promise((r) => setTimeout(r, seconds * 1000));
   bench.on = false; clearInterval(timer);
+  // track source: paired = drawn (a held frame overwritten before the client drew it was never on screen)
+  const pairedFrames = stats.frameSource === "track" ? (stats.drawnFrames || 0) - bench.drawn0 : (stats.heldFrames || 0) - bench.paired0;
   await sampleRtp();
   const summary = summarize(seconds);
+  if (bench.lateMs !== undefined) summary.benchAtLateMs = bench.lateMs;
+  summary.frameSource = stats.frameSource || "video";
+  summary.vfFormat = stats.vfFormat || null;
+  summary.yuvCheck = stats.yuvCheck || null;   // ?yuvupload=1: shader vs Chrome conversion of the same frames   // track source: the decoded frames' pixel format (I420/NV12: CPU-side planes)
+  // split mode: frames the client actually drew (each paired with its exact UI state); captures hold the display
+  if (params.get("ui") !== "0") { summary.pairedFrames = pairedFrames; summary.pairedFps = pairedFrames / seconds; }
+  summary.captures = bench.captures || 0; summary.capturePausedMs = Math.round(bench.capturePausedMs || 0);
+  // shown frames per second of live display: without the time the display was held for reference captures (a
+  // measurement step of split runs; pixel runs never hold)
+  summary.shownFpsLive = summary.seconds - summary.capturePausedMs / 1000 > 0 ? summary.videoFramesShown / (summary.seconds - summary.capturePausedMs / 1000) : null;
+  // the captured pictures, held during the window, go to the server now (the report waits for them)
+  summary.heldUploads = await flushUploads();
+  bench.holdUploads = false;
   if (bench.drops) summary.drops = bench.drops.map((d) => ({ at: d.at, offlineS: d.for,
     reconnectMs: d.connectedAt !== undefined ? Math.round(d.connectedAt - d.netBackAt) : null,
     videoBackMs: d.videoAt !== undefined ? Math.round(d.videoAt - d.netBackAt) : null,
@@ -1319,39 +1898,103 @@ async function runLauncher() {
   setInterval(() => { if (last && last.state === "starting") send("ahello"); }, 5000);
 }
 
-// ?refs=N (stream bench --refs): every N frames the received frame goes to the server, to compare with the frame the
-// game sent (stream_quality.py): split mode the world frame shown with its UI, pixel mode (?ui=0) the whole frame;
-// every 10th time also the picture the viewer saw (for figures).
+// Captured pictures are held in the page while the measured window runs and sent to the server only after it (before
+// the report): uploads through the emulated link would compete with the stream being measured (a 2-4 MB PNG a second
+// on the same uplink / downlink as the video and its congestion-control feedback). ?refupload=live sends them at once.
+const heldUploads = [], pendingBlobs = new Set();
+function uploadFrame(f, kind, blob) {
+  const url = "/api/frame?f=" + f + "&kind=" + kind;
+  if (bench.holdUploads && params.get("refupload") !== "live") { heldUploads.push([url, blob]); bench.heldBytes = (bench.heldBytes || 0) + blob.size; }
+  else fetch(url, { method: "POST", body: blob }).catch(() => {});
+}
+// PNG encoding of the captures. Chrome's canvas.toBlob encodes on the main thread (in idle slices): about 2 MP per
+// capture, up to three per sample, which took the page's frame loop from 60 to ~52 fps during benchmarks and lowered
+// the shown frame rate it measures. Instead the canvas is snapshotted as an ImageBitmap (taken at the call, so the
+// content is exactly the captured frame) and encoded by a worker on its own OffscreenCanvas. ?pngworker=0: old path.
+let pngWorker = null, pngJobs = new Map(), pngSeq = 0;
+function pngWorkerOf() {
+  if (pngWorker !== null) return pngWorker;
+  pngWorker = false;
+  if (params.get("pngworker") === "0" || typeof OffscreenCanvas === "undefined" || typeof Worker === "undefined") return pngWorker;
+  try {
+    const src = "onmessage = async (e) => { const { id, bmp } = e.data; try {" +
+      " const c = new OffscreenCanvas(bmp.width, bmp.height), x = c.getContext('2d'); x.drawImage(bmp, 0, 0); bmp.close();" +
+      " postMessage({ id, blob: await c.convertToBlob({ type: 'image/png' }) }); } catch (err) { postMessage({ id, error: String(err) }); } };";
+    pngWorker = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+    pngWorker.onmessage = (e) => { const j = pngJobs.get(e.data.id); if (j) { pngJobs.delete(e.data.id); j(e.data); } };
+    log("capture PNGs encoded in a worker");
+  } catch (e) { pngWorker = false; log("PNG worker unavailable (" + e.message + "): encoding on the page"); }
+  return pngWorker;
+}
+function pngOf(canvas, f, kind) {   // the flush waits for every pending one
+  const w = pngWorkerOf();
+  const p = !w ? new Promise((r) => canvas.toBlob((b) => { if (b) uploadFrame(f, kind, b); r(); }, "image/png"))
+    : createImageBitmap(canvas, { premultiplyAlpha: "none", colorSpaceConversion: "none" }).then((bmp) => new Promise((r) => {
+        const id = ++pngSeq;
+        pngJobs.set(id, (d) => { if (d.blob) uploadFrame(f, kind, d.blob); else log("PNG worker: " + d.error); r(); });
+        w.postMessage({ id, bmp }, [bmp]);
+      }));
+  pendingBlobs.add(p); p.finally(() => pendingBlobs.delete(p));
+  return p;
+}
+async function flushUploads() {
+  await Promise.all([...pendingBlobs]);
+  const t = performance.now(), n = heldUploads.length;
+  for (const [url, b] of heldUploads.splice(0)) await fetch(url, { method: "POST", body: b }).catch(() => {});
+  return { frames: n, mb: Math.round((bench.heldBytes || 0) / 1e5) / 10, seconds: Math.round((performance.now() - t) / 100) / 10 };
+}
+
+// ?refs=N (stream bench --refs): every N frames the received frame is captured, to compare with the frame the game sent.
+// Pixel mode (?ui=0): the whole received frame ("full"; every 10th time also the picture shown, for figures).
+// Split mode: the picture as shown ("shown": received world under the client's UI), then the client's UI alone over a
+// black and over a white world ("uionly", "uiwhite"). Every blend the client does is affine in the world behind it, so
+// the two give the UI's colour and coverage per pixel: the analysis composes the same UI over the game's own lossless
+// world frame (ref/f<N>.png) offline (shownref_offline.py), with no download during the run. ?refcheck=1 also does the
+// old in-run composition (downloads the reference frame: for validating the offline one, not for measurements).
+// The display is held while a capture is in progress; the time is reported (summary.capturePausedMs).
 function sendRefs(n) {
   const c = document.createElement("canvas"), x = c.getContext("2d");
   let sent = 0;
   const post = (kind, f, src, w, h) => {
     c.width = w; c.height = h;
     x.drawImage(src, 0, 0, w, h, 0, 0, w, h);
-    c.toBlob((b) => b && fetch("/api/frame?f=" + f + "&kind=" + kind, { method: "POST", body: b }).catch(() => {}), "image/png");
+    return pngOf(c, f, kind);
   };
   const frames2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   const snap = (kind, f) => {
     const s = composite(), c2 = document.createElement("canvas"); c2.width = s.width; c2.height = s.height;
     c2.getContext("2d").drawImage(s, 0, 0);
-    return new Promise((r) => c2.toBlob((b) => { if (b) fetch("/api/frame?f=" + f + "&kind=" + kind, { method: "POST", body: b }).catch(() => {}); r(); }, "image/png"));
+    return pngOf(c2, f, kind);
   };
+  const fill = (color) => { heldCanvas(); heldFrame.ctx.fillStyle = color; heldFrame.ctx.fillRect(0, 0, heldFrame.width, heldFrame.height - BAND); };   // the tag band rows stay
+  // ?refwin=K (game: -uionlyStreamRefWindow K): the game saves the K frames from each N-th on; the first of them shown
+  // here is captured, once per window
+  const win = Math.max(1, +params.get("refwin") || 1);
+  let lastWindow = -1;
   onVideoFrame(async (f) => {
-    if (f % n !== 0 || !bench.on || pairingPaused) return;
-    const v = $("video");
+    if (f % n >= win || Math.floor(f / n) === lastWindow || !bench.on || pairingPaused) return;
+    const v = frameSrc || $("video");
     if (params.get("ui") === "0") {
-      post("full", f, v, v.videoWidth, v.videoHeight - BAND);
-      if (sent++ % 10 === 0) { await frames2(); await snap("shown", f); }   // figures
+      lastWindow = Math.floor(f / n);
+      post("full", f, v, srcW(v), srcH(v) - BAND);
+      if (sent++ % 10 === 0) { await frames2(); snap("shown", f); }   // figures
       return;
     }
     if (!heldFrame || heldFrame.frame !== f) return;
-    post("world", f, heldFrame, heldFrame.width, heldFrame.height - BAND);
-    // split: the picture as shown (received world under the client's UI), then the same UI state over the game's own
-    // lossless world frame: the difference is only the world video's quality
+    lastWindow = Math.floor(f / n);
+    if (params.get("refsworld") === "1") post("world", f, heldCanvas(), heldFrame.width, heldFrame.height - BAND);
     pairingPaused = true;
+    const tp = performance.now();
     try {
       await frames2();
-      await snap("shown", f);
+      snap("shown", f);
+      if (params.get("refcheck") !== "1") {
+        fill("#000"); await frames2(); snap("uionly", f);
+        fill("#fff"); await frames2(); snap("uiwhite", f);
+        return;
+      }
+      fill("#000"); await frames2(); snap("uionly", f);
+      fill("#fff"); await frames2(); snap("uiwhite", f);
       let img = null;
       // the game writes the frame in the background (GPU read-back, PNG): wait for it, up to 6 s
       for (let i = 0; i < 120 && !img; i++) {
@@ -1361,11 +2004,14 @@ function sendRefs(n) {
       }
       if (!img) log("reference frame " + f + " not available");
       if (img) {
-        heldFrame.ctx.drawImage(img, 0, 0, img.width, img.height, 0, 0, img.width, img.height);   // the tag band rows stay
+        heldCanvas().ctx.drawImage(img, 0, 0, img.width, img.height, 0, 0, img.width, img.height);   // the tag band rows stay
         await frames2();
-        await snap("shownref", f);
+        snap("shownref", f);
       }
-    } finally { pairingPaused = false; }
+    } finally {
+      pairingPaused = false;
+      bench.capturePausedMs = (bench.capturePausedMs || 0) + (performance.now() - tp); bench.captures = (bench.captures || 0) + 1;
+    }
   });
 }
 

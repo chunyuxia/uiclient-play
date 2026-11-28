@@ -1,8 +1,8 @@
 {
  "game": "unchained",
  "product": "Unchained",
- "width": 1280,
- "height": 720,
+ "width": 1920,
+ "height": 1080,
  "band": 16,
  "touch": {
   "pad": [
@@ -29,7 +29,7 @@
    "parts": [
     "Build/ui-client-web-mobile.wasm.part00"
    ],
-   "size": 17068243,
+   "size": 17127365,
    "gzip": true
   },
   "data": {
@@ -42,7 +42,7 @@
     "Build/ui-client-web-mobile.data.part05",
     "Build/ui-client-web-mobile.data.part06"
    ],
-   "size": 290429565,
+   "size": 290510222,
    "gzip": true
   }
  },
@@ -60,5 +60,5 @@
    ]
   }
  ],
- "version": "ab23a99d95"
+ "version": "8a4d97ed19"
 }
