@@ -1019,17 +1019,23 @@ async function startVideo() {
       setStatus("");
       const connectedAt = performance.now();
       await new Promise((lost) => {
-        let timer = null, ended = false;
+        let timer = null, timerFor = null, ended = false;
         const end = (why) => { if (ended) return; ended = true; clearTimeout(timer); report("lost", { why }); lost(); };   // reported once
+        const arm = (key, ms, why) => { if (timerFor !== key) { clearTimeout(timer); timerFor = key; timer = setTimeout(() => end(why), ms); } };
         const check = () => {
           if (ended) return;
           const st = pc.iceConnectionState;
           if (st === "failed" || st === "closed") return end("ice-" + st);
           if (st === "disconnected") {
-            if (!timer) { report("unstable"); timer = setTimeout(() => end("disconnected-4s"), 4000); }
+            if (timerFor !== st) report("unstable");
+            arm(st, 4000, "disconnected-4s");
             setStatus("Connection unstable...");
           }
-          else { clearTimeout(timer); timer = null; if (st === "connected" || st === "completed") setStatus(""); }
+          // never connected: an offer made while the phone was switching networks (Wi-Fi off, mobile data on) can
+          // carry the old network's addresses; its checks then go nowhere and the browser may take long or never to
+          // call it failed. A new attempt gathers the current addresses.
+          else if (st === "new" || st === "checking") arm("connecting", 10000, "checking-10s");
+          else { clearTimeout(timer); timer = timerFor = null; if (st === "connected" || st === "completed") setStatus(""); }
         };
         pc.oniceconnectionstatechange = () => { log("ICE " + pc.iceConnectionState); check(); };
         check();
